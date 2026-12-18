@@ -91,7 +91,9 @@ class Roster:
         user = event.user
         if not user.username:
             return None
-        if user.username in self.ignore:
+        # self.ignore is lowercased (here and in main.apply_runtime_config), so compare
+        # lowercased too: "Nightbot" and "nightbot" are the same bot.
+        if user.username.lower().strip() in self.ignore:
             return None
         msg = (event.message or "").strip()
         if len(msg) < self.min_len:

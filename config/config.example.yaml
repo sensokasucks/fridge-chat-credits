@@ -7,6 +7,12 @@ app:
   log_level: "INFO"
   session_file: "data/session.json"
   save_every_sec: 10
+  # The desk has no login, so only pages from this PC (127.0.0.1 / localhost) may
+  # change anything. Only if you open the desk from another device on purpose, list
+  # that address here, e.g. allowed_hosts: ["192.168.1.20"] and
+  # allowed_origins: ["http://192.168.1.20:3854"]. Restart after editing these by hand.
+  # allowed_hosts: []
+  # allowed_origins: []
 
 roster:
   ignore_own_channel: true

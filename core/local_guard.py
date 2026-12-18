@@ -21,8 +21,10 @@ Also resolves the admin token: a placeholder like ``change-me`` is never
 accepted — Core generates a random one in ``data/admin_token.txt``.
 
 In Chat Credits the settings live under ``app:`` (``LocalGuard(config, section="app")``).
-Note: at the moment api/server.py does not install LocalGuardMiddleware, and its
-CORS setting allows any origin (see checklists/chat-credits.md for the intended setup).
+api/server.py create_app() installs LocalGuardMiddleware in front of every route and
+uses LOOPBACK_ORIGIN_REGEX for its CORS setting, so both agree on what "our own page" is.
+The admin-token helpers below are unused in Chat Credits (it has no admin token);
+they stay so this file keeps matching Stream Core's copy.
 """
 
 from __future__ import annotations

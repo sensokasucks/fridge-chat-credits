@@ -1,11 +1,15 @@
 """Sanity checks for core/look.py's sanitizer — run: python3 core/test_look.py
+(or ``python -m pytest`` from the repo root, which runs test_look_sanitizer below).
 
 Guards that every motion the editor offers (overlay/credits-editor.js) survives
 sanitize_look / merge_look, so Matrix / Teletype presets don't fall back to a crawl.
 Run from the core/ folder or with core/ on the path (it imports ``look`` directly).
 """
 
-from look import ALLOWED_MOTIONS, merge_look, sanitize_look
+try:  # run as a script from core/ (imports look directly)
+    from look import ALLOWED_MOTIONS, merge_look, sanitize_look
+except ImportError:  # collected by pytest from the repo root as core.test_look
+    from core.look import ALLOWED_MOTIONS, merge_look, sanitize_look
 
 
 # Tiny assert helper: exit with FAIL on the first broken check.
@@ -26,6 +30,11 @@ def main():
     check("merge keeps matrix", merged["motion"] == "matrix" and merged["matrix_density"] == 1.4)
     check("all editor motions allowed", {"matrix", "typewriter", "starwars", "ticker"}.issubset(set(ALLOWED_MOTIONS)))
     print("look sanitizer ok")
+
+
+# pytest entry point: the same checks as running the file by hand.
+def test_look_sanitizer():
+    main()
 
 
 if __name__ == "__main__":

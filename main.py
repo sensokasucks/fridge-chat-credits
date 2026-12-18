@@ -266,6 +266,10 @@ async def _run() -> None:
         format="%(asctime)s %(levelname)-7s %(name)s  %(message)s",
         datefmt="%H:%M:%S",
     )
+    # httpx logs every request URL at INFO (YouTube polls every few seconds); keep it
+    # to warnings so the console stays readable and no URL with a key is ever printed.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     app_core = ChatCredits(config)
     await app_core.start()
@@ -273,7 +277,8 @@ async def _run() -> None:
     # Env vars win over config.yaml so a launcher can move the app without editing YAML.
     host = os.environ.get("CREDITS_HOST") or config.get("app", {}).get("host") or "127.0.0.1"
     port = int(os.environ.get("CREDITS_PORT") or config.get("app", {}).get("port") or 3854)
-    fastapi_app = create_app(app_core.state)
+    # bind_host lets LocalGuard accept the address we really listen on (CREDITS_HOST too).
+    fastapi_app = create_app(app_core.state, bind_host=host)
 
     uv_config = uvicorn.Config(
         fastapi_app,
