@@ -15,7 +15,16 @@ unless mode is forced.
 Both modes poll (there is no push socket): the wait between polls comes from
 YouTube's own hint (pollingIntervalMillis / timeoutMs), never below 2 s, and
 8 s after an error (15 s after an API 403). Message ids are remembered so a message seen twice is only
-counted once. ``mode`` and ``channel_id`` are optional keys under ``youtube:``
+counted once.
+
+Waiting for a stream: if the app starts before the stream is live, the first lookup
+(liveChatId / innertube page) finds no chat. Instead of giving up until a restart it
+tries again after RETRY_FIRST_SEC, doubling up to RETRY_MAX_SEC. A lost innertube
+continuation also goes back to that lookup instead of stopping.
+
+The API key never goes into a URL: official mode sends it in the X-goog-api-key
+header (Google APIs read it there), and errors are logged by _safe_error() as a
+status / error type only, so the key cannot end up in the console or a log file. ``mode`` and ``channel_id`` are optional keys under ``youtube:``
 in config.yaml (they are not in core/config.py DEFAULTS); channel_id is unused.
 """
 
@@ -38,6 +47,22 @@ log = logging.getLogger("adapters.youtube")
 VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
 CHAT_URL = "https://www.googleapis.com/youtube/v3/liveChat/messages"
 INNERTUBE_CHAT_URL = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat"
+
+# Seconds between "is the chat there yet?" lookups while waiting for a stream:
+# starts at RETRY_FIRST_SEC and doubles up to RETRY_MAX_SEC. Official mode spends
+# 1 quota unit per lookup, so at most 12 an hour once it reaches 5 minutes.
+RETRY_FIRST_SEC = 30.0
+RETRY_MAX_SEC = 300.0
+
+
+def _safe_error(exc: BaseException) -> str:
+    """Describe an HTTP error without its URL or body (they could carry a key).
+
+    Used by every log line in this adapter that reports a failed request.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 # Innertube pages and endpoints expect a normal desktop browser.
 BROWSER_HEADERS = {
@@ -127,17 +152,40 @@ class YouTubeAdapter(BaseAdapter):
     # Official Data API v3
     # ------------------------------------------------------------------
 
+    async def _wait(self, seconds: float) -> bool:
+        """Sleep ``seconds`` unless stop() is called first; True means "stop now"."""
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return not self._running
+
     async def _loop_official(self) -> None:
         interval = 5.0
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            if not self.live_chat_id:
-                self.live_chat_id = await self._resolve_chat_id(client)
-                if not self.live_chat_id:
-                    log.error(
-                        "Could not resolve YouTube liveChatId for video %s",
-                        self.video_id,
-                    )
+        # The key rides in a header on every request of this client, never in the URL.
+        async with httpx.AsyncClient(
+            timeout=20.0, headers={"X-goog-api-key": self.api_key}
+        ) as client:
+            retry = RETRY_FIRST_SEC
+            while self._running and not self.live_chat_id:
+                try:
+                    self.live_chat_id = await self._resolve_chat_id(client)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning("YouTube liveChatId lookup failed (%s)", _safe_error(e))
+                if self.live_chat_id:
+                    break
+                log.warning(
+                    "No live chat yet for YouTube video %s (not live?) - trying again in %.0fs",
+                    self.video_id,
+                    retry,
+                )
+                if await self._wait(retry):
                     return
+                retry = min(retry * 2, RETRY_MAX_SEC)
+            if not self._running:
+                return
             log.info("YouTube official liveChatId=%s", self.live_chat_id)
             while self._running:
                 try:
@@ -145,24 +193,20 @@ class YouTubeAdapter(BaseAdapter):
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    log.warning("YouTube official poll error: %s", e)
+                    log.warning("YouTube official poll error: %s", _safe_error(e))
                     interval = 8.0
-                try:
-                    await asyncio.wait_for(
-                        self._stop.wait(), timeout=max(2.0, interval)
-                    )
+                if await self._wait(max(2.0, interval)):
                     break
-                except asyncio.TimeoutError:
-                    pass
 
     async def _resolve_chat_id(self, client: httpx.AsyncClient) -> str:
-        """Look up the video's activeLiveChatId (needs the stream to be live)."""
+        """Look up the video's activeLiveChatId ("" until the stream is live).
+
+        ``client`` already carries the API key header (_loop_official)."""
         r = await client.get(
             VIDEOS_URL,
             params={
                 "part": "liveStreamingDetails",
                 "id": self.video_id,
-                "key": self.api_key,
             },
         )
         r.raise_for_status()
@@ -177,7 +221,6 @@ class YouTubeAdapter(BaseAdapter):
         params: dict[str, Any] = {
             "liveChatId": self.live_chat_id,
             "part": "snippet,authorDetails",
-            "key": self.api_key,
             "maxResults": 200,
         }
         if self._page_token:
@@ -248,37 +291,41 @@ class YouTubeAdapter(BaseAdapter):
         async with httpx.AsyncClient(
             timeout=25.0, headers=BROWSER_HEADERS, follow_redirects=True
         ) as client:
-            api_key, continuation, client_version = await self._bootstrap_innertube(
-                client
-            )
-            if not api_key or not continuation:
-                log.error(
-                    "YouTube innertube bootstrap failed for video %s "
-                    "(is the stream live with chat enabled?)",
-                    self.video_id,
-                )
-                return
-            log.info("YouTube innertube ready (video=%s)", self.video_id)
+            retry = RETRY_FIRST_SEC
+            # Outer loop: (re)load the chat page until it gives a key + continuation.
             while self._running:
-                try:
-                    continuation, interval = await self._poll_innertube(
-                        client, api_key, continuation, client_version
+                api_key, continuation, client_version = await self._bootstrap_innertube(
+                    client
+                )
+                if not api_key or not continuation:
+                    log.warning(
+                        "YouTube chat for video %s not found (not live yet, or chat off?) "
+                        "- trying again in %.0fs",
+                        self.video_id,
+                        retry,
                     )
-                    if not continuation:
-                        log.warning("YouTube innertube continuation lost — stopping")
-                        break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    log.warning("YouTube innertube poll error: %s", e)
-                    interval = 8.0
-                try:
-                    await asyncio.wait_for(
-                        self._stop.wait(), timeout=max(2.0, interval)
-                    )
-                    break
-                except asyncio.TimeoutError:
-                    pass
+                    if await self._wait(retry):
+                        return
+                    retry = min(retry * 2, RETRY_MAX_SEC)
+                    continue
+                retry = RETRY_FIRST_SEC
+                log.info("YouTube innertube ready (video=%s)", self.video_id)
+                # Inner loop: poll until stopped or the continuation is lost.
+                while self._running:
+                    try:
+                        continuation, interval = await self._poll_innertube(
+                            client, api_key, continuation, client_version
+                        )
+                        if not continuation:
+                            log.warning("YouTube innertube continuation lost - reloading chat")
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        log.warning("YouTube innertube poll error: %s", _safe_error(e))
+                        interval = 8.0
+                    if await self._wait(max(2.0, interval)):
+                        return
 
     async def _bootstrap_innertube(
         self, client: httpx.AsyncClient
@@ -335,7 +382,7 @@ class YouTubeAdapter(BaseAdapter):
                 if api_key and continuation:
                     return api_key, continuation, client_version
             except Exception as e:
-                log.debug("innertube bootstrap via %s failed: %s", url, e)
+                log.debug("innertube bootstrap via %s failed: %s", url, _safe_error(e))
 
         return api_key, continuation, client_version
 
