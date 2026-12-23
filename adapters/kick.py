@@ -4,6 +4,11 @@ Start-up looks up the channel's numeric chatroom id from ``kick.channel_slug``
 (Kick's public channel API), unless ``kick.chatroom_id`` is set in config.yaml
 (use that when the lookup returns 403). Then it subscribes to that chatroom on
 Kick's Pusher WebSocket and emits a ChatEvent per chat message.
+
+If the lookup fails (Kick down, 403, no internet yet) the adapter does not give up:
+the lookup runs inside the background task and is tried again after
+LOOKUP_RETRY_FIRST_SEC, doubling up to LOOKUP_RETRY_MAX_SEC, until it works or
+the app stops. The Pusher socket reconnects with its own 3 s .. 30 s back-off.
 """
 
 from __future__ import annotations
@@ -27,6 +32,10 @@ PUSHER_URL = (
     "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679"
     "?protocol=7&client=js&version=8.4.0-rc2&flash=false"
 )
+
+# Seconds between chatroom id lookups after a failed one (doubles each time).
+LOOKUP_RETRY_FIRST_SEC = 30.0
+LOOKUP_RETRY_MAX_SEC = 300.0
 
 # Kick's API tends to refuse requests that do not look like a browser.
 BROWSER_HEADERS = {
@@ -62,21 +71,11 @@ class KickAdapter(BaseAdapter):
         if not self.slug or self.slug.startswith("YOUR_"):
             log.warning("Kick channel_slug not set — adapter off")
             return
-        if not self.chatroom_id:
-            self.chatroom_id = await self._resolve_chatroom_id(self.slug)
-        if not self.chatroom_id:
-            log.error(
-                "Could not resolve Kick chatroom for '%s'. "
-                "Set kick.chatroom_id in config.yaml "
-                "(open https://kick.com/api/v2/channels/%s and copy chatroom.id)",
-                self.slug,
-                self.slug,
-            )
-            return
         self._running = True
         self._stop.clear()
+        # The chatroom lookup happens inside the task (_ws_loop), so a failed lookup
+        # is retried there and never blocks or ends start-up.
         self._ws_task = asyncio.create_task(self._ws_loop(), name="kick-ws")
-        log.info("Kick listening on '%s' (chatroom %s)", self.slug, self.chatroom_id)
 
     async def stop(self) -> None:
         self._running = False
@@ -117,7 +116,38 @@ class KickAdapter(BaseAdapter):
                     log.warning("Kick lookup failed %s: %s", url, e)
         return None
 
+    async def _wait(self, seconds: float) -> bool:
+        """Sleep ``seconds`` unless stop() is called first; True means "stop now"."""
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return not self._running
+
+    async def _wait_for_chatroom(self) -> bool:
+        """Look up the chatroom id until it works; False if the app stopped first."""
+        retry = LOOKUP_RETRY_FIRST_SEC
+        while self._running and not self.chatroom_id:
+            self.chatroom_id = await self._resolve_chatroom_id(self.slug)
+            if self.chatroom_id:
+                break
+            log.error(
+                "Could not resolve Kick chatroom for '%s' - trying again in %.0fs. "
+                "If this keeps happening, set kick.chatroom_id in config.yaml "
+                "(open https://kick.com/api/v2/channels/%s and copy chatroom.id)",
+                self.slug,
+                retry,
+                self.slug,
+            )
+            if await self._wait(retry):
+                return False
+            retry = min(retry * 2, LOOKUP_RETRY_MAX_SEC)
+        return bool(self._running and self.chatroom_id)
+
     async def _ws_loop(self) -> None:
+        if not await self._wait_for_chatroom():
+            return
+        log.info("Kick listening on '%s' (chatroom %s)", self.slug, self.chatroom_id)
         backoff = 3.0
         while self._running:
             try:

@@ -7,6 +7,12 @@ create_app() builds the FastAPI app that main.py serves on 127.0.0.1:3854.
 - /ws             pushes {"type": "theme" | "play" | "roster", "data": ...} to the
                   overlay and desk; clients may send "ping" and get {"type": "pong"}.
 - /overlay/*      static files from overlay/; "/" is the desk, "/credits" the overlay.
+
+The desk has no login, so every request first passes core/local_guard.py
+(LocalGuardMiddleware, settings under ``app:``): the Host must be this machine and
+a browser may only change things or open /ws from a loopback page. CORS answers
+only loopback origins (any port, so Stream Core's pages on 3850 still work), so a
+web page elsewhere cannot read /api/config (it holds the YouTube API key).
 """
 
 from __future__ import annotations
@@ -24,7 +30,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 
 from core.models import ChatEvent, ChatUser, Platform
-from core.config import DEFAULTS, save_config as write_yaml_config
+from core.config import DEFAULTS, save_config as write_yaml_config, validate_config
+from core.local_guard import LOOPBACK_ORIGIN_REGEX, LocalGuard, LocalGuardMiddleware
 from core.credits_theme import LOOK_DEFAULTS
 
 log = logging.getLogger("api.server")
@@ -80,6 +87,10 @@ class AppState:
         self.adapters: dict = {}
         self.bus = None
         self.cast = None
+        # Set by create_app: the LocalGuard in front of every route, and the host
+        # uvicorn binds (PUT /api/config re-applies allow-lists with it).
+        self.guard: Optional[LocalGuard] = None
+        self.bind_host: Optional[str] = None
 
 
 def _theme_path(state: AppState) -> Path:
@@ -125,15 +136,32 @@ def roster_payload(state: AppState) -> dict:
     return snap
 
 
-def create_app(state: AppState) -> FastAPI:
+def _guard_config(config: dict, bind_host: Optional[str]) -> dict:
+    """The config LocalGuard reads, with ``app.host`` set to the address uvicorn really
+    binds (main.py may take it from CREDITS_HOST instead of config.yaml)."""
+    app_cfg = dict((config or {}).get("app") or {})
+    if bind_host:
+        app_cfg["host"] = bind_host
+    return {"app": app_cfg}
+
+
+def create_app(state: AppState, bind_host: Optional[str] = None) -> FastAPI:
+    """Build the app. main.py passes ``bind_host`` = the host it hands uvicorn."""
     app = FastAPI(title="Fridge Chat Credits", version="1.0.0")
-    # Note: this allows any origin, and core/local_guard.py is not installed here.
+    # CORS: only our own loopback pages may read answers from another port/page.
+    # Same regex as LocalGuard's Origin check, so the two always agree.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=LOOPBACK_ORIGIN_REGEX,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Added last = runs first: refuses foreign Host / Origin before CORS or any route.
+    # Extra LAN names/origins: app.allowed_hosts / app.allowed_origins in config.yaml.
+    guard = LocalGuard(_guard_config(state.config, bind_host), section="app")
+    app.add_middleware(LocalGuardMiddleware, guard=guard)
+    state.guard = guard
+    state.bind_host = bind_host
     manager = ConnectionManager()
     state.ws = manager
 
@@ -176,6 +204,14 @@ def create_app(state: AppState) -> FastAPI:
         incoming = body.get("config") if isinstance(body.get("config"), dict) else body
         if not isinstance(incoming, dict) or not incoming:
             return JSONResponse({"ok": False, "error": "config object required"}, status_code=400)
+        # Check every known key's type/range BEFORE writing, so a bad save can't leave
+        # a config.yaml that stops the app from starting (core/config.validate_config).
+        problems = validate_config(incoming)
+        if problems:
+            return JSONResponse(
+                {"ok": False, "error": "Not saved: " + "; ".join(problems), "problems": problems},
+                status_code=400,
+            )
         # The YAML is written whole, so a save without ``credits`` would drop the look.
         # Keep current look if the editor didn't send credits
         if "credits" not in incoming and state.theme:
@@ -186,6 +222,10 @@ def create_app(state: AppState) -> FastAPI:
         apply = getattr(state, "apply_config", None)
         if callable(apply):
             apply(incoming)
+        # New app.allowed_hosts / allowed_origins apply at once; the bind host itself
+        # only changes on restart, so the guard keeps the one uvicorn really uses.
+        if state.guard is not None:
+            state.guard.configure(_guard_config(incoming, state.bind_host or "127.0.0.1"))
         return {
             "ok": True,
             "path": str(path),

@@ -476,7 +476,11 @@
           body: JSON.stringify({ config: collectConfig() }),
         });
         const data = await res.json();
-        $("cfg-status").textContent = data.message || "Saved";
+        // PUT /api/config answers ok:false + error (core/config.validate_config) and
+        // writes nothing when a value is wrong; show that instead of "Saved".
+        $("cfg-status").textContent = data.ok === false
+          ? (data.error || data.detail || "Not saved")
+          : (data.message || "Saved");
       } catch (e) {
         $("cfg-status").textContent = String(e.message || e);
       }

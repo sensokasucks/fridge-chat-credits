@@ -181,6 +181,18 @@ The roster, overlay, and control desk do not change.
 
 Bound to `127.0.0.1` by default.
 
+The control desk has no login, so the app only takes changes from pages on this PC:
+a web page from anywhere else (even one open in your own browser) gets "403" and
+cannot read your config, which holds the YouTube API key. If you deliberately open
+the desk from another device, add its address under `app.allowed_hosts` /
+`app.allowed_origins` (see `config/config.example.yaml`).
+
+The desk's **Config** save checks every value first and shows what is wrong instead
+of writing a `config.yaml` that would stop the app from starting.
+
+If you start Chat Credits before going live, Kick and YouTube keep looking for the
+chat (every 30 s, slowing to every 5 min) and join once it is there; no restart needed.
+
 ## Layout
 
 ```
@@ -193,6 +205,7 @@ fridge-chat-credits/
 ├── adapters/      twitch, kick, youtube, stream_core
 ├── api/server.py
 ├── overlay/       credits.html + control.html
+├── tests/         python -m pytest (no network, never touches your config.yaml)
 └── data/          session.json + theme.json (created at runtime)
 ```
 

@@ -3,6 +3,12 @@
 Logs in as a random ``justinfanNNNNN`` nick (Twitch's anonymous read-only
 login), joins ``twitch.channel`` from config.yaml and emits one ChatEvent per
 PRIVMSG. Reconnects with a growing back-off (3 s up to 30 s).
+
+Dead connections: a socket can die without closing (Wi-Fi drop, router reboot),
+and then read() would wait forever with chat silently gone. So when nothing has
+arrived for IDLE_PING_SEC we send our own PING; if still nothing comes back within
+PONG_WAIT_SEC the connection is treated as dead and we reconnect. Twitch itself
+PINGs about every 5 minutes, and a busy chat keeps the line alive anyway.
 """
 
 from __future__ import annotations
@@ -18,9 +24,14 @@ from core.models import ChatEvent, ChatUser, Platform
 
 log = logging.getLogger("adapters.twitch")
 
-# Plain-text IRC port (no TLS); fine for read-only, public chat.
+# Twitch IRC over TLS (6697), so the connection cannot be read or altered on the way.
 HOST = "irc.chat.twitch.tv"
-PORT = 6667
+PORT = 6697
+
+# Seconds of silence before we PING Twitch, then seconds to wait for any answer
+# before reconnecting (see the module docstring).
+IDLE_PING_SEC = 60.0
+PONG_WAIT_SEC = 30.0
 
 # One chat line: optional "@tags " prefix, sender nick, channel, message text.
 PRIVMSG_RE = re.compile(
@@ -84,8 +95,11 @@ class TwitchAdapter(BaseAdapter):
         backoff = 3.0
         nick = f"justinfan{random.randint(10000, 99999)}"
         while self._running:
+            writer = None
             try:
-                reader, writer = await asyncio.open_connection(HOST, PORT)
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(HOST, PORT, ssl=True), timeout=20.0
+                )
                 self._writer = writer
                 writer.write(
                     (
@@ -98,19 +112,44 @@ class TwitchAdapter(BaseAdapter):
                 await writer.drain()
                 log.info("Twitch IRC connected as %s", nick)
                 backoff = 3.0
-                buf = ""
+                # Raw bytes until a full line arrives, so a letter split across two
+                # reads (emoji, accents) is not mangled by decoding half of it.
+                buf = b""
+                pinged = False  # True while our own keep-alive PING is unanswered
                 while self._running:
-                    data = await reader.read(4096)
+                    try:
+                        data = await asyncio.wait_for(
+                            reader.read(4096),
+                            timeout=PONG_WAIT_SEC if pinged else IDLE_PING_SEC,
+                        )
+                    except asyncio.TimeoutError:
+                        if pinged:
+                            log.warning("Twitch IRC went silent - reconnecting")
+                            break
+                        writer.write(b"PING :keepalive\r\n")
+                        await writer.drain()
+                        pinged = True
+                        continue
                     if not data:
                         break
-                    buf += data.decode("utf-8", "ignore")
-                    while "\r\n" in buf:
-                        line, buf = buf.split("\r\n", 1)
-                        await self._on_line(writer, line)
+                    # Anything at all (chat, PONG, PING) proves the line is alive.
+                    pinged = False
+                    buf += data
+                    while b"\r\n" in buf:
+                        raw_line, buf = buf.split(b"\r\n", 1)
+                        await self._on_line(writer, raw_line.decode("utf-8", "ignore"))
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning("Twitch IRC error: %s — retry in %.1fs", e, backoff)
+            finally:
+                # Close this connection before making a new one, so sockets don't pile up.
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+                    self._writer = None
             if not self._running:
                 break
             try:
@@ -125,7 +164,9 @@ class TwitchAdapter(BaseAdapter):
         if not line:
             return
         if line.startswith("PING"):
-            writer.write(b"PONG :tmi.twitch.tv\r\n")
+            # Echo the server's payload back ("PING :tmi.twitch.tv" -> "PONG :tmi.twitch.tv").
+            payload = line[4:].strip() or ":tmi.twitch.tv"
+            writer.write(f"PONG {payload}\r\n".encode("utf-8"))
             await writer.drain()
             return
         m = PRIVMSG_RE.match(line)
